@@ -354,6 +354,14 @@ def _nearest_offset_bps(offset_bps: int) -> int:
     return min(SHADOW_OFFSETS_BPS, key=lambda b: abs(b - offset_bps))
 
 
+def _latest_snapshot_ts(store: MarketStore, region: str, house_id: int) -> int:
+    row = store.con.execute(
+        "SELECT MAX(snapshot_ts) FROM book_hourly WHERE region = ? AND house_id = ?",
+        [region, house_id],
+    ).fetchone()
+    return int(row[0]) if row and row[0] is not None else 0
+
+
 def estimate_p_fill(
     store: MarketStore,
     region: str,
@@ -364,12 +372,25 @@ def estimate_p_fill(
     item_sale_rate: float = 0.30,
     prior_weight: float = 20.0,
 ) -> FillEstimate:
-    """Beta-Binomial shrunk empirical fill probability from settled shadow orders."""
+    """Beta-Binomial shrunk empirical fill probability from MATURED shadow cohorts.
+
+    Only orders whose full duration has elapsed (`expires_ts <= latest_snapshot_ts`)
+    are included in the denominator so early fills cannot create 100% survivorship bias.
+    """
     prior_p = prior_fill_probability(offset_bps, duration_h=duration_h, item_sale_rate=item_sale_rate)
     bucket_bps = _nearest_offset_bps(offset_bps)
     dur_bucket = 48 if duration_h >= 36 else 24
+    latest_ts = _latest_snapshot_ts(store, region, house_id)
+    if latest_ts <= 0:
+        return FillEstimate(
+            p_fill=prior_p,
+            empirical_fills=0,
+            empirical_total=0,
+            prior_p_fill=prior_p,
+            expected_hours=14.0 if dur_bucket == 24 else 24.0,
+        )
 
-    params: list[Any] = [region, house_id, bucket_bps, dur_bucket]
+    params: list[Any] = [region, house_id, bucket_bps, dur_bucket, latest_ts]
     slot_sql = ""
     if slot in ("morning", "late_night"):
         slot_sql = "AND slot = ?"
@@ -384,6 +405,7 @@ def estimate_p_fill(
         FROM shadow_orders
         WHERE region = ? AND house_id = ?
           AND offset_bps = ? AND duration_h = ?
+          AND expires_ts <= ?
           AND status IN ('FILLED', 'EXPIRED')
           {slot_sql}
         """,
@@ -394,7 +416,7 @@ def estimate_p_fill(
     n_total = int(row[1] or 0) if row else 0
     avg_hours = float(row[2]) if row and row[2] is not None else (14.0 if dur_bucket == 24 else 24.0)
 
-    # Fall back to all slots if slot-specific sample is still tiny
+    # Fall back to all slots if slot-specific matured sample is still tiny
     if slot in ("morning", "late_night") and n_total < 15:
         row_all = store.con.execute(
             """
@@ -405,9 +427,10 @@ def estimate_p_fill(
             FROM shadow_orders
             WHERE region = ? AND house_id = ?
               AND offset_bps = ? AND duration_h = ?
+              AND expires_ts <= ?
               AND status IN ('FILLED', 'EXPIRED')
             """,
-            [region, house_id, bucket_bps, dur_bucket],
+            [region, house_id, bucket_bps, dur_bucket, latest_ts],
         ).fetchone()
         if row_all and int(row_all[1] or 0) > n_total:
             n_filled = int(row_all[0] or 0)
@@ -426,7 +449,8 @@ def estimate_p_fill(
 
 
 def shadow_status_report(store: MarketStore, region: str, house_id: int) -> dict[str, Any]:
-    """Summarize Shadow Fill Surface calibration progress and Morning vs Late Night comparison."""
+    """Summarize Shadow Fill Surface calibration progress on matured cohorts."""
+    latest_ts = _latest_snapshot_ts(store, region, house_id)
     totals = store.con.execute(
         """
         SELECT
@@ -434,11 +458,12 @@ def shadow_status_report(store: MarketStore, region: str, house_id: int) -> dict
             SUM(CASE WHEN status = 'OPEN' THEN 1 ELSE 0 END) AS open_orders,
             SUM(CASE WHEN status = 'FILLED' THEN 1 ELSE 0 END) AS filled_orders,
             SUM(CASE WHEN status = 'EXPIRED' THEN 1 ELSE 0 END) AS expired_orders,
-            COUNT(DISTINCT placed_ts) AS snapshot_hours
+            COUNT(DISTINCT placed_ts) AS snapshot_hours,
+            SUM(CASE WHEN expires_ts <= ? AND status IN ('FILLED', 'EXPIRED') THEN 1 ELSE 0 END) AS matured_orders
         FROM shadow_orders
         WHERE region = ? AND house_id = ?
         """,
-        [region, house_id],
+        [latest_ts, region, house_id],
     ).fetchone()
 
     by_offset = store.con.execute(
@@ -446,15 +471,15 @@ def shadow_status_report(store: MarketStore, region: str, house_id: int) -> dict
         SELECT
             offset_bps,
             duration_h,
-            SUM(CASE WHEN status = 'FILLED' THEN 1 ELSE 0 END) AS n_filled,
-            SUM(CASE WHEN status IN ('FILLED', 'EXPIRED') THEN 1 ELSE 0 END) AS n_settled,
-            AVG(CASE WHEN status = 'FILLED' THEN hours_to_fill END) AS avg_h
+            SUM(CASE WHEN expires_ts <= ? AND status = 'FILLED' THEN 1 ELSE 0 END) AS n_filled,
+            SUM(CASE WHEN expires_ts <= ? AND status IN ('FILLED', 'EXPIRED') THEN 1 ELSE 0 END) AS n_settled,
+            AVG(CASE WHEN expires_ts <= ? AND status = 'FILLED' THEN hours_to_fill END) AS avg_h
         FROM shadow_orders
         WHERE region = ? AND house_id = ?
         GROUP BY offset_bps, duration_h
         ORDER BY duration_h, offset_bps
         """,
-        [region, house_id],
+        [latest_ts, latest_ts, latest_ts, region, house_id],
     ).fetchall()
 
     by_slot = store.con.execute(
@@ -462,15 +487,15 @@ def shadow_status_report(store: MarketStore, region: str, house_id: int) -> dict
         SELECT
             slot,
             COUNT(*) AS n_total,
-            SUM(CASE WHEN status = 'FILLED' THEN 1 ELSE 0 END) AS n_filled,
-            SUM(CASE WHEN status IN ('FILLED', 'EXPIRED') THEN 1 ELSE 0 END) AS n_settled,
-            AVG(CASE WHEN status = 'FILLED' THEN hours_to_fill END) AS avg_h
+            SUM(CASE WHEN expires_ts <= ? AND status = 'FILLED' THEN 1 ELSE 0 END) AS n_filled,
+            SUM(CASE WHEN expires_ts <= ? AND status IN ('FILLED', 'EXPIRED') THEN 1 ELSE 0 END) AS n_settled,
+            AVG(CASE WHEN expires_ts <= ? AND status = 'FILLED' THEN hours_to_fill END) AS avg_h
         FROM shadow_orders
         WHERE region = ? AND house_id = ? AND duration_h = 24 AND offset_bps IN (300, 600, 1000)
         GROUP BY slot
         ORDER BY slot
         """,
-        [region, house_id],
+        [latest_ts, latest_ts, latest_ts, region, house_id],
     ).fetchall()
 
     return {
@@ -479,6 +504,7 @@ def shadow_status_report(store: MarketStore, region: str, house_id: int) -> dict
         "filled_orders": int(totals[2] or 0),
         "expired_orders": int(totals[3] or 0),
         "snapshot_hours": int(totals[4] or 0),
+        "matured_orders": int(totals[5] or 0),
         "by_offset": [
             {
                 "offset_bps": int(r[0]),
