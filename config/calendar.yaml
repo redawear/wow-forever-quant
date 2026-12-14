@@ -1,0 +1,41 @@
+# Known WoW: Forever economic events & versioned recipe overrides
+events:
+  - date: "2026-11-04"
+    type: launch
+    label: "WoW: Forever Global Launch"
+  - date: "2026-12-09"
+    type: raid_unlock
+    label: "Phase 1 Raids Live (Barrow Deeps, Hyjal Summit, Onyxia)"
+  - date: "2026-12-11"
+    type: hotfix
+    label: "Supply Crate & Alchemy Hotfix"
+    url: "https://news.blizzard.com/en-us/article/24315281/wow-forever-hotfixes-december-11-2026"
+    notes:
+      - "Added Death Lotus & Dark Rune to Damaged Undermine Supply Crates"
+      - "Removed Devilsaur Leather, Stonescale Eel, Raw Winter Squid, Huge Emerald from crates"
+      - "Extended 30m stat elixirs to 1h; cut classic flask herbs 30->20 and secondary mats 10->6"
+      - "Major Mana Potion cut from 3 Dreamfoil + 2 Icecap to 2 Dreamfoil + 1 Icecap"
+  - date: "2026-12-15"
+    type: weekly_reset
+    label: "First NA Weekly Raid Reset (07:00 PST) & Feast of Winter Veil Start"
+  - date: "2026-12-23"
+    type: holiday_lull_start
+    label: "Christmas / New Year Raid Attendance Lull (Estimated)"
+  - date: "2027-01-05"
+    type: weekly_reset
+    label: "Post-Holiday Raid Reset Rebound"
+
+# Local recipe overrides taking precedence over upstream APIs when Blizzard hotfixes recipes
+recipe_overrides:
+  - effective_date: "2026-12-11"
+    product_item_id: 13444
+    product_name: "Major Mana Potion"
+    yield_qty: 1
+    reagents:
+      - item_id: 13463  # Dreamfoil
+        qty: 2
+      - item_id: 13467  # Icecap
+        qty: 1
+      - item_id: 8925   # Crystal Vial
+        qty: 1
+    source: "2026-12-11 Blizzard Hotfix"

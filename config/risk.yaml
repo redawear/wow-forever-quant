@@ -1,0 +1,36 @@
+# Phase 0 conservative defaults (150g starting bankroll)
+phase: 0
+starting_cash_copper: 1500000  # 150g
+
+limits:
+  max_deployed_pct: 0.30          # 45g max deployed in Phase 0; step up to 0.65-0.75 in Phase 1
+  min_cash_reserve_pct: 0.70      # Keep 105g liquid during calibration
+  max_item_exposure_pct: 0.06     # 9g max per item in Phase 0
+  max_sector_exposure_pct: 0.18   # Shared cap across correlated items (e.g., raid herbs)
+  max_daily_volume_share: 0.10    # Never hold >10% of estimated daily sales
+  max_deposit_pct_of_price: 0.01  # Block high-vendor-price gear in Phases 0-1
+  max_open_positions: 6
+  max_snapshot_age_minutes: 90    # Older than 90m -> sell-only brief
+
+trade_hurdles:
+  min_expected_net_return: 0.10   # 10% net after 5% AH cut & expected deposits
+  min_fill_probability: 0.60
+  min_sold_per_day: 200
+  min_unit_price_copper: 500      # >= 5s (avoid near-vendor junk)
+  default_duration_hours: 24
+  max_relist_attempts: 2
+  force_exit_days: 5
+
+llm_overlay:
+  enabled: true
+  allowed_multipliers: [0.0, 0.25, 0.5, 0.75, 1.0]  # Downside-only in Phases 0-1
+  can_create_trades: false
+  can_write_prices: false
+
+circuit_breakers:
+  drawdown_halve_pct: 0.05
+  drawdown_pause_buys_pct: 0.10
+  pause_days: 2
+
+# Copper fingerprint suffix (00..99) appended to resting sell prices for automatic tracking
+copper_fingerprint: 37

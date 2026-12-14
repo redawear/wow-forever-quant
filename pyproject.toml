@@ -1,0 +1,33 @@
+[project]
+name = "wow-forever-quant"
+version = "0.1.0"
+description = "Once-a-day quantitative + LLM-assisted Auction House analytics and decision-support system for World of Warcraft: Forever."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+  "duckdb>=1.1.0",
+  "httpx>=0.28.0",
+  "pydantic>=2.10.0",
+  "pyyaml>=6.0.2",
+  "rich>=13.9.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.3.0",
+  "ruff>=0.8.0",
+]
+
+[project.scripts]
+wq = "wow_quant.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/wow_quant"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"

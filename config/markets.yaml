@@ -1,0 +1,32 @@
+primary:
+  region: us
+  ruleset_id: 2          # Normal (PvE)
+  ruleset_slug: normal
+  faction: alliance
+  house_id: 111
+  namespace: dynamic-forever-us
+  ah_cut: 0.05
+
+# Reference houses for cross-realm regime checks & EU->US lead-lag research
+references:
+  - name: us_pvp_alliance
+    region: us
+    ruleset_id: 1
+    house_id: 110
+    namespace: dynamic-forever-us
+  - name: eu_normal_alliance
+    region: eu
+    ruleset_id: 2
+    house_id: 111
+    namespace: dynamic-forever-eu
+
+retention:
+  raw_blizzard_days: 29  # Rolling retention for raw Blizzard API payloads
+  keep_derived_features: true
+  keep_ledger_forever: true
+
+# Candidate login slots evaluated in parallel during Phase 0
+sessions:
+  morning_utc: "15:30"     # 07:30 PST (overlaps Tue 07:00 PST raid reset)
+  late_night_utc: "07:00"  # 23:00 PST (post-prime-time supply depth)
+  brief_lead_minutes: 15
