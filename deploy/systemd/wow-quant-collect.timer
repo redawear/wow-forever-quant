@@ -1,0 +1,12 @@
+[Unit]
+Description=Run wow-forever-quant collector twice hourly (:10 after EU publish, :35 after US publish)
+
+[Timer]
+# Blizzard publishes EU Forever snapshots around :04 and US around :29 past each hour.
+# Conditional If-Modified-Since returns 304 Not Modified in ~200ms when unchanged.
+OnCalendar=*:10,35:00
+RandomizedDelaySec=45
+Persistent=true
+
+[Install]
+WantedBy=timers.target

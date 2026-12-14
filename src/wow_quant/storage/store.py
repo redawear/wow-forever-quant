@@ -78,6 +78,52 @@ CREATE TABLE IF NOT EXISTS tape_hourly (
     undercut_units INTEGER NOT NULL,
     PRIMARY KEY (region, house_id, curr_ts, item_id)
 );
+
+CREATE TABLE IF NOT EXISTS shadow_orders (
+    order_id VARCHAR PRIMARY KEY,
+    region VARCHAR NOT NULL,
+    house_id INTEGER NOT NULL,
+    placed_ts BIGINT NOT NULL,
+    expires_ts BIGINT NOT NULL,
+    slot VARCHAR NOT NULL,
+    item_id INTEGER NOT NULL,
+    ref_floor BIGINT NOT NULL,
+    list_price BIGINT NOT NULL,
+    offset_bps INTEGER NOT NULL,
+    duration_h INTEGER NOT NULL,
+    qty_virtual INTEGER NOT NULL,
+    queue_ahead_at_place INTEGER NOT NULL,
+    status VARCHAR NOT NULL,
+    filled_ts BIGINT,
+    hours_to_fill DOUBLE,
+    min_floor_seen BIGINT,
+    cum_sold_at_or_above INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS news_log (
+    url VARCHAR PRIMARY KEY,
+    title VARCHAR NOT NULL,
+    fetched_ts BIGINT NOT NULL,
+    matched_keywords VARCHAR NOT NULL,
+    classified_json VARCHAR
+);
+
+CREATE TABLE IF NOT EXISTS overlay_audit (
+    run_ts BIGINT NOT NULL,
+    session_slot VARCHAR NOT NULL,
+    item_id INTEGER NOT NULL,
+    quant_ev_copper BIGINT NOT NULL,
+    quant_qty INTEGER NOT NULL,
+    llm_mode VARCHAR NOT NULL,
+    llm_action VARCHAR NOT NULL,
+    llm_multiplier DOUBLE NOT NULL,
+    llm_reason_code VARCHAR NOT NULL,
+    llm_rationale VARCHAR,
+    final_qty INTEGER NOT NULL,
+    entry_price BIGINT NOT NULL,
+    target_sell BIGINT NOT NULL,
+    PRIMARY KEY (run_ts, session_slot, item_id)
+);
 """
 
 
@@ -565,3 +611,263 @@ class MarketStore:
             "sale_rate": float(row[3] or 0.0),
             "umbral_mkt": int(row[4] or 0),
         }
+
+    def get_all_items_meta(self) -> dict[int, dict[str, Any]]:
+        rows = self.con.execute(
+            """
+            SELECT item_id, name, quality, cls, sub, ilvl,
+                   COALESCE(sold_per_day, 0.0), COALESCE(sale_rate, 0.0),
+                   COALESCE(avg_sale, 0), COALESCE(umbral_mkt, 0)
+            FROM items_meta
+            """
+        ).fetchall()
+        return {
+            int(r[0]): {
+                "item_id": int(r[0]),
+                "name": str(r[1]),
+                "quality": int(r[2] or 0),
+                "cls": str(r[3] or ""),
+                "sub": str(r[4] or ""),
+                "ilvl": int(r[5] or 0),
+                "sold_per_day": float(r[6]),
+                "sale_rate": float(r[7]),
+                "avg_sale": int(r[8]),
+                "umbral_mkt": int(r[9]),
+            }
+            for r in rows
+        }
+
+    def latest_books_bulk(
+        self,
+        region: str,
+        house_id: int,
+        item_ids: set[int] | None = None,
+    ) -> tuple[int, dict[int, list[tuple[int, int]]]]:
+        """Load the latest raw commodity L2 book across all (or filtered) items."""
+        row = self.con.execute(
+            """
+            SELECT last_modified_ts, parquet_path
+            FROM snapshots
+            WHERE region = ? AND house_id = ? AND kind = 'commodities'
+            ORDER BY last_modified_ts DESC
+            LIMIT 1
+            """,
+            [region, house_id],
+        ).fetchone()
+        if not row:
+            return 0, {}
+        ts, rel_path = int(row[0]), str(row[1])
+        p = self.data_dir / rel_path
+        if not p.exists():
+            return ts, {}
+
+        rows = self.con.execute(
+            f"SELECT item_id, unit_price, quantity FROM read_parquet('{p.as_posix()}')"
+        ).fetchall()
+        grouped: dict[int, list[tuple[int, int]]] = defaultdict(list)
+        for iid, price, qty in rows:
+            iid_int = int(iid)
+            if item_ids is not None and iid_int not in item_ids:
+                continue
+            grouped[iid_int].append((int(price), int(qty)))
+        return ts, dict(grouped)
+
+    def latest_book_summaries(self, region: str, house_id: int) -> tuple[int, dict[int, dict[str, Any]]]:
+        row = self.con.execute(
+            """
+            SELECT MAX(snapshot_ts)
+            FROM book_hourly
+            WHERE region = ? AND house_id = ?
+            """,
+            [region, house_id],
+        ).fetchone()
+        if not row or row[0] is None:
+            return 0, {}
+        ts = int(row[0])
+        rows = self.con.execute(
+            """
+            SELECT item_id, min_price, robust_floor, p15_price, median_price,
+                   vwap_10, vwap_50, vwap_100, depth_5pct, total_qty, auction_count, level_count
+            FROM book_hourly
+            WHERE region = ? AND house_id = ? AND snapshot_ts = ?
+            """,
+            [region, house_id, ts],
+        ).fetchall()
+        return ts, {
+            int(r[0]): {
+                "item_id": int(r[0]),
+                "min_price": int(r[1]),
+                "robust_floor": int(r[2]),
+                "p15_price": int(r[3]),
+                "median_price": int(r[4]),
+                "vwap_10": int(r[5]) if r[5] is not None else None,
+                "vwap_50": int(r[6]) if r[6] is not None else None,
+                "vwap_100": int(r[7]) if r[7] is not None else None,
+                "depth_5pct": int(r[8]),
+                "total_qty": int(r[9]),
+                "auction_count": int(r[10]),
+                "level_count": int(r[11]),
+            }
+            for r in rows
+        }
+
+    def rolling_book_stats(
+        self,
+        region: str,
+        house_id: int,
+        days: int = 7,
+        as_of_ts: int | None = None,
+    ) -> dict[int, dict[str, Any]]:
+        """Compute rolling historical book stats for fair-value anchors and break tests."""
+        if as_of_ts is None:
+            r = self.con.execute(
+                "SELECT MAX(snapshot_ts) FROM book_hourly WHERE region = ? AND house_id = ?",
+                [region, house_id],
+            ).fetchone()
+            if not r or r[0] is None:
+                return {}
+            as_of_ts = int(r[0])
+
+        cutoff = as_of_ts - days * 86400
+        rows = self.con.execute(
+            """
+            SELECT
+                item_id,
+                COUNT(*) AS sample_hours,
+                CAST(MEDIAN(robust_floor) AS BIGINT) AS med_floor,
+                CAST(MIN(robust_floor) AS BIGINT) AS min_floor,
+                CAST(MAX(robust_floor) AS BIGINT) AS max_floor,
+                AVG(total_qty) AS mean_qty,
+                STDDEV_POP(robust_floor) AS std_floor,
+                COUNT(DISTINCT CAST(snapshot_ts / 86400 AS BIGINT)) AS sample_days
+            FROM book_hourly
+            WHERE region = ? AND house_id = ? AND snapshot_ts >= ? AND snapshot_ts <= ?
+            GROUP BY item_id
+            """,
+            [region, house_id, cutoff, as_of_ts],
+        ).fetchall()
+        return {
+            int(r[0]): {
+                "sample_hours": int(r[1]),
+                "med_floor": int(r[2]),
+                "min_floor": int(r[3]),
+                "max_floor": int(r[4]),
+                "mean_qty": float(r[5] or 0.0),
+                "std_floor": float(r[6] or 0.0),
+                "sample_days": int(r[7]),
+            }
+            for r in rows
+        }
+
+    def recent_tape_stats(
+        self,
+        region: str,
+        house_id: int,
+        hours: int = 48,
+        as_of_ts: int | None = None,
+    ) -> dict[int, dict[str, Any]]:
+        if as_of_ts is None:
+            r = self.con.execute(
+                "SELECT MAX(curr_ts) FROM tape_hourly WHERE region = ? AND house_id = ?",
+                [region, house_id],
+            ).fetchone()
+            if not r or r[0] is None:
+                return {}
+            as_of_ts = int(r[0])
+        cutoff = as_of_ts - hours * 3600
+        rows = self.con.execute(
+            """
+            SELECT
+                item_id,
+                COUNT(*) AS tape_hours,
+                SUM(partial_sold_units) AS partial_sold,
+                SUM(sold_units_est) AS sold_est,
+                SUM(new_units) AS new_units,
+                SUM(undercut_units) AS undercut_units
+            FROM tape_hourly
+            WHERE region = ? AND house_id = ? AND curr_ts >= ? AND curr_ts <= ?
+            GROUP BY item_id
+            """,
+            [region, house_id, cutoff, as_of_ts],
+        ).fetchall()
+        return {
+            int(r[0]): {
+                "tape_hours": int(r[1]),
+                "partial_sold": int(r[2] or 0),
+                "sold_est": int(r[3] or 0),
+                "new_units": int(r[4] or 0),
+                "undercut_units": int(r[5] or 0),
+            }
+            for r in rows
+        }
+
+    def upsert_news(self, items: list[Any]) -> int:
+        if not items:
+            return 0
+        inserted = 0
+        for it in items:
+            exists = self.con.execute("SELECT 1 FROM news_log WHERE url = ?", [it.url]).fetchone()
+            if exists:
+                continue
+            self.con.execute(
+                """
+                INSERT INTO news_log (url, title, fetched_ts, matched_keywords, classified_json)
+                VALUES (?, ?, ?, ?, NULL)
+                """,
+                [it.url, it.title, int(it.fetched_ts), ",".join(it.matched_keywords)],
+            )
+            inserted += 1
+        return inserted
+
+    def recent_news(self, days: int = 10) -> list[dict[str, Any]]:
+        cutoff = int(time.time()) - days * 86400
+        rows = self.con.execute(
+            """
+            SELECT url, title, fetched_ts, matched_keywords, classified_json
+            FROM news_log
+            WHERE fetched_ts >= ?
+            ORDER BY fetched_ts DESC
+            """,
+            [cutoff],
+        ).fetchall()
+        return [
+            {
+                "url": str(r[0]),
+                "title": str(r[1]),
+                "fetched_ts": int(r[2]),
+                "matched_keywords": [k for k in str(r[3] or "").split(",") if k],
+                "classified_json": r[4],
+            }
+            for r in rows
+        ]
+
+    def log_overlay_audit(self, rows: list[dict[str, Any]]) -> int:
+        if not rows:
+            return 0
+        for r in rows:
+            self.con.execute(
+                """
+                INSERT OR REPLACE INTO overlay_audit (
+                    run_ts, session_slot, item_id, quant_ev_copper, quant_qty,
+                    llm_mode, llm_action, llm_multiplier, llm_reason_code,
+                    llm_rationale, final_qty, entry_price, target_sell
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    int(r["run_ts"]),
+                    str(r["session_slot"]),
+                    int(r["item_id"]),
+                    int(r["quant_ev_copper"]),
+                    int(r["quant_qty"]),
+                    str(r["llm_mode"]),
+                    str(r["llm_action"]),
+                    float(r["llm_multiplier"]),
+                    str(r["llm_reason_code"]),
+                    str(r.get("llm_rationale") or ""),
+                    int(r["final_qty"]),
+                    int(r["entry_price"]),
+                    int(r["target_sell"]),
+                ],
+            )
+        return len(rows)
+

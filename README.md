@@ -1,38 +1,75 @@
 # wow-forever-quant
 
-A **100% ToS-compliant, once-a-day quantitative + LLM decision-support system** for the *World of Warcraft: Forever* Auction House.
+Open-source, 100% ToS-compliant **once-a-day quant + LLM trading toolkit** for *World of Warcraft: Forever* (default target: **US Normal Alliance — AH 111**).
 
-> **Not a bot.** This project never interacts with the WoW client, automates gameplay, or simulates input. It collects public Auction House API snapshots, computes Level-2 order-book microstructure signals, overlays structured LLM hotfix/regime analysis, and outputs a concise **Daily Trade Brief** for manual execution in ~10–15 minutes per day.
+Designed for players who can only log in **once per day (~10–15 minutes)** and want disciplined, data-driven gold compounding without bots, automation, or daytime babysitting.
 
-## Core Design Principles
+## Features
 
-1. **Patient Liquidity Provision (Once-a-Day Native):** Never play the 1-copper undercut war. Buy off-peak supply surpluses with strict limit-sweep rules and list depth-priced 24h/48h resting orders that clear during NA evening & Tuesday–Thursday raid demand.
-2. **Level-2 Order-Book Microstructure:** Powered by Blizzard's official Battle.net API (`dynamic-forever-{region}`), computing exact sweep VWAPs, auction-ID diff absorption ("tape"), undercut refill rates, supply wall detection, and an empirically calibrated **Shadow Fill Surface** (`P_fill`).
-3. **Zero LLM Arithmetic:** All prices, VWAPs, deposit-adjusted EVs, position caps, and risk guardrails are strictly deterministic code. The LLM analyst layer reads a structured market + news packet and outputs **schema-validated labels only** (`ok` / `reduce` / `veto` + hotfix classification), audited against a parallel pure-quant paper portfolio.
-4. **Zero-Typing Reconciliation:** Unique copper-fingerprinted listing prices (e.g., `...37c`) plus optional SavedVariables / 30-second CLI sync keep your cash & inventory ledger accurate.
+- **Hourly Level-2 Collector:** Polls Blizzard's live `dynamic-forever-us` / `dynamic-forever-eu` Auction House APIs with conditional `If-Modified-Since` caching, persisting Zstd-compressed Parquet snapshots + DuckDB hourly order books and auction-ID diff absorption tapes (with rolling 29-day raw retention).
+- **Shadow Fill Surface Simulator:** Places virtual 24h & 48h orders across offsets (`-2%` to `+25%`) every hour and settles them against real subsequent L2 books & tapes to calibrate empirical `P_fill` and compare **Morning (`15:30 UTC`)** vs. **Late Night (`07:00 UTC`)** login slots.
+- **Deterministic Quant Engine:** Lag-buffered sweep VWAP, supply-wall ceiling detection, cross-realm regime checks (`US 111` vs `US PvP 110` & `EU 111`), versioned hotfix recipe NAV overrides (`config/calendar.yaml`), deposit-adjusted EV ranking, copper fingerprinting (`...37c`), and FIFO lot management.
+- **Schema-Gated Analyst Overlay:** Downside-only risk multipliers (`ok` / `reduce` / `veto`) with strict JSON validation (`can_create_trades=false`, `can_write_prices=false`), deterministic calendar/hotfix rules baseline, optional OpenAI-compatible LLM provider (`WOW_QUANT_LLM_API_KEY`), and parallel Quant-Only vs. Quant+Overlay audit logging in DuckDB.
+- **Daily Trade Brief + `AuctionatorForever` Export:** Generates Markdown + terminal execution briefs with one-click caret-separated shopping import strings.
 
-## Planned Architecture
+## Quickstart
 
-```text
-wow-forever-quant/
-├── config/          # Markets, risk guardrails, phase calendar, recipe overrides
-├── docs/            # Full architecture & quant methodology
-├── src/wow_quant/
-│   ├── collectors/  # Blizzard L2 API, Umbral Market metadata/TSM priors, Blizzard hotfix watcher
-│   ├── storage/     # DuckDB + Zstd Parquet (29-day rolling raw Blizzard retention) + SQLite ledger
-│   ├── quant/       # L2 sweep VWAP, ID-diff tape, shadow fill surface, seasonality, recipe NAV, x-realm
-│   ├── strategy/    # Deposit-adjusted EV ranker, exit ladder, deterministic guardrails
-│   ├── overlay/     # Structured LLM analyst packet, schema validation, quant-vs-LLM audit
-│   ├── ledger/      # Copper fingerprint tracker, SavedVariables parser, CLI reconciliation
-│   └── brief/       # Daily Trade Brief renderer + Auctionator/TSM import strings
-└── tests/
+```bash
+pip install -e ".[dev]"
 ```
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design, formulas, and Phase 0 → Phase 4 scaling plan.
+Store your Battle.net API credentials outside the repo (never commit secrets):
 
-## Data Sources & Attribution
+```bash
+mkdir -p ~/.config/wow-quant
+cat > ~/.config/wow-quant/blizzard.env << 'EOF'
+BLIZZARD_CLIENT_ID="your_client_id"
+BLIZZARD_CLIENT_SECRET="your_client_secret"
+EOF
+chmod 600 ~/.config/wow-quant/blizzard.env
+```
 
-- **Blizzard Battle.net Game Data API** (`dynamic-forever-us` / `dynamic-forever-eu`) — hourly Level-2 Auction House order books.
-- **[Data by Umbral Market](https://umbralmarket.com/forever)** — item names, TSM regional velocity priors, historical series, and base profession recipes.
+### Core CLI Commands
 
-*World of Warcraft and Battle.net are trademarks of Blizzard Entertainment, Inc. This is an independent open-source analytics project with no affiliation with Blizzard Entertainment.*
+```bash
+# 1. Pull latest Level-2 snapshots + update Shadow Fill Surface + check Blizzard news
+wq collect --with-news
+
+# 2. Check database, tape, and shadow status
+wq status
+wq shadow status
+
+# 3. Inspect a live Level-2 commodity order book
+wq book "Demonsage"
+
+# 4. Initialize your manual FIFO ledger (e.g. 150g starting bankroll)
+wq ledger init 150
+wq ledger status
+
+# 5. Generate your Once-a-Day Trade Brief + AuctionatorForever shopping import string
+wq brief --slot morning
+```
+
+### Automated Hourly Collection (`systemd --user`)
+
+Copy the templates in [`deploy/systemd/`](deploy/systemd/) to `~/.config/systemd/user/`, adjust `WorkingDirectory` to your clone path, and enable:
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now wow-quant-collect.timer
+systemctl --user list-timers wow-quant-collect.timer
+```
+
+## Architecture & Methodology
+
+See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full microstructure math, shadow fill calibration, LLM guardrails, and Phase 0 → Phase 3 scaling roadmap.
+
+## Attribution & Compliance
+
+- **100% Manual Execution:** This tool only reads public APIs and generates offline analytical briefs. It never interacts with the World of Warcraft client or automates gameplay.
+- Item names and TSM velocity priors: [Data by Umbral Market](https://umbralmarket.com/forever).
+- Auction house order-book snapshots: Official Blizzard Battle.net Game Data APIs.
+
+## License
+
+MIT — see [`LICENSE`](LICENSE).

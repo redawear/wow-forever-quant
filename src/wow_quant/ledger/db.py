@@ -116,16 +116,68 @@ class PortfolioLedger:
         self.con.commit()
         return net_proceeds
 
+    def record_farm_deposit(self, cash_copper: int, note: str = "Farming / non-AH gold deposit") -> None:
+        self.con.execute(
+            "INSERT INTO account_events (ts, event_type, cash_delta, note) VALUES (?, 'FARM_DEPOSIT', ?, ?)",
+            (int(time.time()), int(cash_copper), note),
+        )
+        self.con.commit()
+
+    def record_relist(self, lot_id: int, listed_price: int, deposit_copper: int = 0) -> None:
+        now = int(time.time())
+        cur = self.con.cursor()
+        cur.execute(
+            """
+            UPDATE open_lots
+            SET listed_price = ?, relist_count = relist_count + 1
+            WHERE lot_id = ? AND status = 'OPEN'
+            """,
+            (int(listed_price), int(lot_id)),
+        )
+        if deposit_copper > 0:
+            cur.execute(
+                "INSERT INTO account_events (ts, event_type, cash_delta, note) VALUES (?, 'DEPOSIT_FEE', ?, ?)",
+                (now, -int(deposit_copper), f"Relist deposit for lot #{lot_id}"),
+            )
+        self.con.commit()
+
+    def sync_cash(self, actual_cash_copper: int, note: str = "Manual cash reconciliation") -> int:
+        delta = int(actual_cash_copper) - self.cash_balance()
+        if delta != 0:
+            self.con.execute(
+                "INSERT INTO account_events (ts, event_type, cash_delta, note) VALUES (?, 'CASH_SYNC', ?, ?)",
+                (int(time.time()), delta, note),
+            )
+            self.con.commit()
+        return delta
+
+    def is_initialized(self) -> bool:
+        row = self.con.execute("SELECT COUNT(*) FROM account_events").fetchone()
+        return int(row[0]) > 0
+
     def cash_balance(self) -> int:
         row = self.con.execute("SELECT COALESCE(SUM(cash_delta), 0) FROM account_events").fetchone()
         return int(row[0])
+
+    def open_lots_detailed(self) -> list[dict[str, Any]]:
+        rows = self.con.execute(
+            """
+            SELECT lot_id, item_id, opened_ts, qty_remaining, unit_cost,
+                   target_sell, listed_price, relist_count
+            FROM open_lots
+            WHERE status = 'OPEN' AND qty_remaining > 0
+            ORDER BY opened_ts ASC
+            """
+        ).fetchall()
+        return [dict(r) for r in rows]
 
     def open_inventory(self) -> list[dict[str, Any]]:
         rows = self.con.execute(
             """
             SELECT item_id, SUM(qty_remaining) AS qty,
                    ROUND(SUM(qty_remaining * unit_cost) * 1.0 / SUM(qty_remaining)) AS avg_cost,
-                   MIN(opened_ts) AS oldest_ts
+                   MIN(opened_ts) AS oldest_ts,
+                   MAX(relist_count) AS max_relists
             FROM open_lots
             WHERE status = 'OPEN' AND qty_remaining > 0
             GROUP BY item_id
@@ -133,3 +185,32 @@ class PortfolioLedger:
             """
         ).fetchall()
         return [dict(r) for r in rows]
+
+    def capital_summary(self) -> dict[str, int]:
+        cash = self.cash_balance()
+        inv_row = self.con.execute(
+            """
+            SELECT COALESCE(SUM(qty_remaining * unit_cost), 0)
+            FROM open_lots
+            WHERE status = 'OPEN' AND qty_remaining > 0
+            """
+        ).fetchone()
+        inv_cost = int(inv_row[0])
+        contrib_row = self.con.execute(
+            """
+            SELECT COALESCE(SUM(cash_delta), 0)
+            FROM account_events
+            WHERE event_type IN ('INIT', 'FARM_DEPOSIT', 'WITHDRAW')
+            """
+        ).fetchone()
+        contributed = int(contrib_row[0])
+        net_worth = cash + inv_cost
+        trading_pnl = net_worth - contributed
+        return {
+            "cash_copper": cash,
+            "inventory_cost_copper": inv_cost,
+            "net_worth_copper": net_worth,
+            "contributed_copper": contributed,
+            "trading_pnl_copper": trading_pnl,
+        }
+

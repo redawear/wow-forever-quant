@@ -61,7 +61,8 @@ def fetch_blizzard_news(timeout: float = 20.0) -> list[NewsItem]:
             href = "https://news.blizzard.com" + href
         if href in seen:
             continue
-        raw_title = re.sub(r"<[^>]+>", " ", m.group(2))
+        body = re.sub(r"<(style|script)\b[^>]*>.*?</\1>", " ", m.group(2), flags=re.IGNORECASE | re.DOTALL)
+        raw_title = re.sub(r"<[^>]+>", " ", body)
         title = re.sub(r"\s+", " ", unescape(raw_title)).strip()
         if not title or len(title) < 6:
             continue

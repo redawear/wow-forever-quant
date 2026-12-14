@@ -1,0 +1,13 @@
+[Unit]
+Description=wow-forever-quant hourly Blizzard L2 collector + shadow fill sync
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/wow-forever-quant
+ExecStart=/usr/bin/python3 -m wow_quant.cli collect --with-news
+Nice=10
+IOSchedulingClass=best-effort
+StandardOutput=journal
+StandardError=journal
